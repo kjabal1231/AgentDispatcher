@@ -1,0 +1,461 @@
+"""Chat transcript: scrollable column of message cards."""
+from __future__ import annotations
+
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QTimer, Signal
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from aura.gui.aura_widget import AuraWidget
+from aura.gui.cards._helpers import _fade_in_widget
+from aura.gui.cards.assistant_card import AssistantCard
+from aura.gui.cards.code_writer_card import CodeWriterCard
+from aura.gui.cards.diff_card import DiffCard
+from aura.gui.cards.error_card import ErrorCard
+from aura.gui.cards.plan_writer_card import PlanWriterCard
+from aura.gui.cards.spec_card import SpecCard
+from aura.gui.cards.terminal_card import TerminalCard
+from aura.gui.cards.user_card import UserCard
+from aura.gui.controllers import ToolStreamController
+from aura.gui.theme import (
+    ACCENT,
+    BG_ALT,
+    DANGER,
+    FG,
+    FG_DIM,
+    FG_ITALIC,
+    SUCCESS,
+)
+
+
+class ChatView(QScrollArea):
+    """Vertical, scrollable column of cards."""
+
+    retry_requested = Signal()
+    mermaid_detected = Signal(str)  # emits the raw mermaid code
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        container = QWidget()
+        self._layout = QVBoxLayout(container)
+        self._layout.setContentsMargins(20, 20, 20, 20)
+        self._layout.setSpacing(32)
+        self._layout.addStretch(1)
+        self.setWidget(container)
+
+        self._current_assistant: AssistantCard | None = None
+        self._current_aura: AuraWidget | None = None
+        # Map tool_call_id -> the assistant card that owns it (for routing diff-after).
+        self._tool_owner: dict[str, AssistantCard] = {}
+        # Map dispatch tool_call_id -> SpecCard.
+        self._spec_cards: dict[str, SpecCard] = {}
+        # Map tool_call_id -> TerminalCard.
+        self._terminal_cards: dict[str, TerminalCard] = {}
+        # Map tool_call_id -> ToolStreamController.
+        self._controllers: dict[str, ToolStreamController] = {}
+        self._empty_hint: QLabel | None = None
+        self._scroll_anim: QPropertyAnimation | None = None
+        self._compact_tools: bool = False
+        self._compact_tool_names: dict[str, str] = {}
+        self._is_bulk_updating: bool = False
+        self._show_empty_hint()
+
+        # Follow new content while the user is reading the bottom of the thread.
+        # If they scroll upward, leave the viewport alone until they return.
+        self._auto_follow_bottom = True
+        self._last_scroll_max = 0
+        self.verticalScrollBar().rangeChanged.connect(self._on_scroll_range_changed)
+        self.verticalScrollBar().valueChanged.connect(self._on_scroll_value_changed)
+
+    def _on_scroll_range_changed(self, min_val: int, max_val: int) -> None:
+        """If we were at the bottom before the range increased, stay at the bottom."""
+        if max_val > self._last_scroll_max and self._auto_follow_bottom:
+            self._set_scrollbar_to_bottom()
+        self._last_scroll_max = max_val
+
+    def _on_scroll_value_changed(self, value: int) -> None:
+        bar = self.verticalScrollBar()
+        self._auto_follow_bottom = bar.maximum() - value <= 60
+
+    # ---- container management --------------------------------------------
+
+    def begin_bulk_update(self) -> None:
+        """Suspend animations and scrolling for bulk card insertion."""
+        self._is_bulk_updating = True
+
+    def end_bulk_update(self) -> None:
+        """Resume animations and scrolling, and sync the view."""
+        self._is_bulk_updating = False
+        self.scroll_to_bottom(force=True)
+
+    def _add_card(self, w: QWidget) -> None:
+        if self._empty_hint is not None:
+            self._empty_hint.deleteLater()
+            self._empty_hint = None
+        # Ensure parentage to prevent "window flashes"
+        if w.parent() is None:
+            w.setParent(self)
+        # Insert before the trailing stretch.
+        self._layout.insertWidget(self._layout.count() - 1, w)
+        if not self._is_bulk_updating:
+            _fade_in_widget(w)
+            self._scroll_to_bottom()
+
+    def _is_at_bottom(self, threshold: int = 30) -> bool:
+        bar = self.verticalScrollBar()
+        return bar.maximum() - bar.value() <= threshold
+
+    def _scroll_to_bottom(self, force: bool = False) -> None:
+        if self._is_bulk_updating and not force:
+            return
+        if not force and not self._auto_follow_bottom:
+            return
+        self._auto_follow_bottom = True
+        bar = self.verticalScrollBar()
+        # Stop any in-flight smooth scroll
+        if hasattr(self, '_scroll_anim') and self._scroll_anim is not None:
+            self._scroll_anim.stop()
+        self._scroll_anim = QPropertyAnimation(bar, b"value")
+        self._scroll_anim.setDuration(150)
+        self._scroll_anim.setStartValue(bar.value())
+        self._scroll_anim.setEndValue(bar.maximum())
+        self._scroll_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._scroll_anim.start()
+
+    def _set_scrollbar_to_bottom(self) -> None:
+        bar = self.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def scroll_to_bottom(self, force: bool = False) -> None:
+        """Move to the newest content, with delayed passes for late layout changes."""
+        self._scroll_to_bottom(force=force)
+        if force:
+            self._auto_follow_bottom = True
+            for delay in (0, 50, 150):
+                QTimer.singleShot(delay, self._set_scrollbar_to_bottom)
+
+    def set_compact_tools(self, enabled: bool) -> None:
+        self._compact_tools = enabled
+
+    def _show_empty_hint(self) -> None:
+        hint = QLabel(
+            "Start by describing the bug, dragging in code, or pasting a screenshot."
+        )
+        hint.setStyleSheet(f"color: {FG_ITALIC}; font-style: italic;")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._layout.insertWidget(0, hint)
+        self._empty_hint = hint
+
+    # ---- mutation API -----------------------------------------------------
+
+    def reset(self) -> None:
+        # Strip everything except the trailing stretch.
+        while self._layout.count() > 1:
+            item = self._layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._current_assistant = None
+        self._current_aura = None
+        self._tool_owner.clear()
+        self._spec_cards.clear()
+        self._terminal_cards.clear()
+        self._controllers.clear()
+        self._compact_tool_names.clear()
+        self._auto_follow_bottom = True
+        self._last_scroll_max = 0
+        self._empty_hint = None
+        self._show_empty_hint()
+
+    def add_user(self, text: str, image_b64s: list[str] | None = None) -> None:
+        # Slight right inset on user cards so the conversation rhythm is visible at a glance —
+        # not a chat-bubble alignment, just enough to feel like input vs. output.
+        wrapper = QWidget(self)
+        wrapper.setStyleSheet("background: transparent;")
+        h = QHBoxLayout(wrapper)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+        h.addWidget(UserCard(text, image_b64s, parent=wrapper), 1)
+        h.addSpacing(40)
+        self._add_card(wrapper)
+        self._current_assistant = None  # next assistant turn opens a new card
+
+    def begin_assistant(self) -> AssistantCard:
+        card = AssistantCard(compact_tools=self._compact_tools, parent=self)
+        card._chat_view = self
+        self._current_assistant = card
+        wrapper = AuraWidget(card, glow_color=ACCENT, glow_spread=16, parent=self)
+        self._current_aura = wrapper
+        self._add_card(wrapper)
+        wrapper.start_aura()
+        wrapper.set_glow_state("thinking")
+        return card
+
+    def current_assistant(self) -> AssistantCard:
+        if self._current_assistant is None:
+            return self.begin_assistant()
+        return self._current_assistant
+
+    def append_reasoning(self, text: str) -> None:
+        self.current_assistant().append_reasoning(text)
+        if self._current_aura is not None:
+            self._current_aura.set_glow_state("thinking")
+        self._scroll_to_bottom()
+
+    def append_content(self, text: str) -> None:
+        ac = self.current_assistant()
+        # The first content delta means reasoning is done.
+        if not ac._content_label.isVisible():
+            ac.reasoning_done()
+        # On first content delta, ensure the glow is in "thinking" state
+        # (important for planners that don't produce reasoning content).
+        if not ac._content_label.isVisible() and self._current_aura is not None:
+            self._current_aura.set_glow_state("thinking")
+        ac.append_content(text)
+        self._scroll_to_bottom()
+
+    def add_tool_call(self, tool_call_id: str, name: str) -> None:
+        if self._current_aura is not None:
+            self._current_aura.set_glow_state("coding")
+
+        # Heavy tools that should always show a card, even in compact mode.
+        is_heavy = name in (
+            "write_file",
+            "edit_file",
+            "edit_symbol",
+            "dispatch_to_worker",
+            "run_research",
+        )
+
+        if self._compact_tools and not is_heavy:
+            ac = self.current_assistant()
+            ac.notify_compact_tool_start(name)
+            self._compact_tool_names[tool_call_id] = name
+            self._scroll_to_bottom()
+            return
+
+        # Reuse existing controller if this ID was already started (uncommon but possible in replay/retry)
+        controller = self._controllers.get(tool_call_id)
+        if controller is None:
+            controller = ToolStreamController(name, parent=self)
+            self._controllers[tool_call_id] = controller
+
+        ac = self.current_assistant()
+        if name in ("write_file", "edit_file", "edit_symbol"):
+            card = CodeWriterCard(name, parent=self)
+            if not ac._tool_cluster.isVisible():
+                ac._tool_cluster.setVisible(True)
+            ac._tool_cluster_layout.addWidget(card)
+            self._tool_owner[tool_call_id] = ac
+
+            # Wire code writer signals
+            controller.path_resolved.connect(card.set_target_path)
+            controller.content_updated.connect(card.update_content)
+            controller.state_changed.connect(lambda s: card.set_result(s == "done"))
+
+        elif name == "dispatch_to_worker" or name == "run_research":
+            card = PlanWriterCard(parent=self)
+            if not ac._tool_cluster.isVisible():
+                ac._tool_cluster.setVisible(True)
+            ac._tool_cluster_layout.addWidget(card)
+            self._tool_owner[tool_call_id] = ac
+
+            # Wire plan writer signals
+            controller.goal_updated.connect(card.set_goal)
+            controller.content_updated.connect(card.update_spec)
+            controller.state_changed.connect(lambda s: card.set_result(s == "done"))
+
+        else:
+            card = ac.add_tool_card(tool_call_id, name)
+            if card is not None:
+                card.setParent(self) # Ensure it has a parent before layout
+            self._tool_owner[tool_call_id] = ac
+            if card is not None:
+                # Wire generic tool card signals
+                controller.args_updated.connect(card.update_args)
+                controller.result_finalized_text.connect(lambda text: card.set_result(controller._state == "done", text))
+
+        self._scroll_to_bottom()
+
+    def append_tool_args(self, tool_call_id: str, fragment: str) -> None:
+        if self._compact_tools:
+            return
+        controller = self._controllers.get(tool_call_id)
+        if controller:
+            controller.append_fragment(fragment)
+            self._scroll_to_bottom()
+
+    def set_tool_result(self, tool_call_id: str, ok: bool, result_text: str) -> None:
+        if self._compact_tools and tool_call_id in self._compact_tool_names:
+            name = self._compact_tool_names.pop(tool_call_id, "tool")
+            ac = self.current_assistant()
+            ac.notify_compact_tool_done(name)
+            return
+
+        controller = self._controllers.pop(tool_call_id, None)
+        if controller:
+            controller.finalize(ok, result_text)
+            self._scroll_to_bottom()
+
+    def append_terminal_output(self, tool_call_id: str, text: str) -> None:
+        """Append a chunk of stdout/stderr to the TerminalCard."""
+        card = self._terminal_cards.get(tool_call_id)
+        if card is not None:
+            card.append_output(text)
+        self._scroll_to_bottom()
+
+    def add_diff_card(
+        self,
+        owner_tool_call_id: str,
+        rel_path: str,
+        old: str,
+        new: str,
+        decision: str,
+        is_new_file: bool,
+    ) -> None:
+        # Attach diff card to the assistant that owned the tool call.
+        ac = self._tool_owner.get(owner_tool_call_id) or self.current_assistant()
+        card = DiffCard(rel_path, old, new, decision, is_new_file, parent=self)
+        # Append as a footer under the assistant card.
+        ac.add_footer_widget(card)
+        self._scroll_to_bottom()
+
+    def add_error(self, title: str, message: str, show_retry: bool = False) -> None:
+        card = ErrorCard(title, message, show_retry=show_retry, parent=self)
+        if show_retry:
+            card.retry_clicked.connect(self.retry_requested.emit)
+        self._add_card(card)
+
+    def stop_current_aura(self) -> None:
+        if self._current_aura is not None:
+            self._current_aura.stop_aura()
+
+    def hold_aura_coding(self) -> None:
+        """Keep the current aura alive in coding state (for dispatch transitions)."""
+        if self._current_aura is not None:
+            self._current_aura.set_glow_state("coding")
+
+    def assistant_done(self) -> None:
+        ac = self._current_assistant
+        if ac is None:
+            return
+        ac.finalize_content()
+        # Stop the breathing glow — content is complete, no need to pulse anymore.
+        if self._current_aura is not None:
+            self._current_aura.stop_aura()
+        self._scroll_to_bottom()
+
+    def finalize_markdown_only(self) -> None:
+        """Finalize Markdown rendering without stopping the breathing aura.
+
+        Use this when the stream has ended but the planner is still busy
+        (e.g. waiting for dispatch resolution) so the aura should keep pulsing.
+        """
+        ac = self._current_assistant
+        if ac is not None:
+            ac.finalize_content()
+            self._scroll_to_bottom()
+
+    def hold_aura_coding(self) -> None:
+        """Transition the current aura to 'coding' color and ensure it stays alive.
+
+        Call after finalize_markdown_only() when the pending work involves
+        tool execution (dispatch_to_worker or other tool calls).
+        Safe to call when _current_aura is None (no-op).
+        """
+        if self._current_aura is not None:
+            self._current_aura.set_glow_state("coding")
+
+    def stop_current_aura(self) -> None:
+        """Stop the breathing glow on the current assistant card without finalizing content."""
+        if self._current_aura is not None:
+            self._current_aura.stop_aura()
+
+    # ---- spec card / worker dispatch ------------------------------------
+
+    def add_spec_card(
+        self,
+        tool_call_id: str,
+        goal: str,
+        files: list[str],
+        spec: str,
+        acceptance: str,
+    ) -> SpecCard:
+        # Hide any in-flight plan writer card for this call ID (baton pass).
+        controller = self._controllers.get(tool_call_id)
+        if controller:
+            # We don't delete it, just hide it from the assistant card cluster.
+            # The AssistantCard holds the actual widget via the layout.
+            ac = self._tool_owner.get(tool_call_id)
+            if ac:
+                for i in range(ac._tool_cluster_layout.count()):
+                    w = ac._tool_cluster_layout.itemAt(i).widget()
+                    if isinstance(w, PlanWriterCard):
+                        w.hide()
+
+        existing = self._spec_cards.get(tool_call_id)
+        if existing is not None:
+            existing.update_spec(goal, files, spec, acceptance)
+            return existing
+        card = SpecCard(tool_call_id, goal, files, spec, acceptance, parent=self)
+        ac = self.current_assistant()
+        ac.add_footer_widget(card)
+        self._spec_cards[tool_call_id] = card
+        self._scroll_to_bottom()
+        return card
+
+    def get_spec_card(self, tool_call_id: str) -> SpecCard | None:
+        return self._spec_cards.get(tool_call_id)
+
+    def add_worker_summary(
+        self, tool_call_id: str, goal: str, ok: bool, summary: str
+    ) -> None:
+        """Add a summary card to the chat after a worker completes."""
+        card = QFrame(self)
+        card.setObjectName("card")
+        card.setStyleSheet(
+            f"QFrame#card {{ background: {BG_ALT}; "
+            f"border: 1px solid rgba(255, 255, 255, 0.08); "
+            f"border-left: 3px solid {SUCCESS if ok else DANGER}; border-radius: 8px; }}"
+        )
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(8)
+
+        # Header
+        status_icon = "✅" if ok else "⚠️"
+        header = QLabel(f"{status_icon} Worker completed")
+        header.setStyleSheet(
+            f"color: {SUCCESS if ok else DANGER}; font-weight: 700; font-size: 12px;"
+        )
+        layout.addWidget(header)
+
+        # Goal (dim)
+        if goal:
+            goal_label = QLabel(goal)
+            goal_label.setWordWrap(True)
+            goal_label.setStyleSheet(f"color: {FG_DIM}; font-style: italic;")
+            layout.addWidget(goal_label)
+
+        # Summary
+        if summary:
+            from aura.gui.markdown_renderer import _render_markdown_with_code
+            body = QLabel()
+            body.setWordWrap(True)
+            body.setTextFormat(Qt.TextFormat.RichText)
+            body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            # Use FG_BODY_USER or FG? The summary is from the worker (assistant-like).
+            # Let's use FG which is the default for assistant.
+            body.setText(_render_markdown_with_code(summary, color=FG))
+            layout.addWidget(body)
+
+
+        self._add_card(card)
